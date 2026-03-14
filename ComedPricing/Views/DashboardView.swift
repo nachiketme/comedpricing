@@ -2,7 +2,16 @@ import SwiftUI
 
 struct DashboardView: View {
     @StateObject private var viewModel = DashboardViewModel()
+    @ObservedObject private var tesla = TeslaAuthService.shared
     @State private var showSettings = false
+    @State private var isRefreshing = false
+    @State private var chargingState: ChargingButtonState = .idle
+    @State private var chargingError: String?
+
+    enum ChargingButtonState {
+        case idle, starting, stopping
+        var isLoading: Bool { self != .idle }
+    }
 
     private var last12Hours: [PricePoint] {
         let cutoff = Date().addingTimeInterval(-12 * 3600)
@@ -10,137 +19,242 @@ struct DashboardView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                // Chart — last 12 hours
-                if !last12Hours.isEmpty {
-                    HourlyChartView(
-                        dayPrices: last12Hours,
-                        threshold: viewModel.alert.thresholdCents
-                    )
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .padding(.horizontal)
-                }
+        NavigationStack {
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.05, green: 0.05, blue: 0.12),
+                        Color(red: 0.08, green: 0.10, blue: 0.20)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
 
-                // Hourly list — full day
-                if !viewModel.dayPrices.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Hourly Breakdown")
-                            .font(.headline)
-                            .padding(.horizontal)
-                            .padding(.vertical, 12)
-
-                        LazyVStack(spacing: 0) {
-                            ForEach(viewModel.dayPrices) { point in
-                                PriceRowView(point: point, threshold: viewModel.alert.thresholdCents)
-                                    .padding(.horizontal)
-                                Divider().padding(.leading)
-                            }
-                        }
+                VStack(spacing: 0) {
+                    headerBar
+                    priceHero
+                        .frame(maxHeight: .infinity)
+                    if !last12Hours.isEmpty {
+                        chartSection
                     }
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .padding(.horizontal)
-                }
-
-                // Error state
-                if case .error(let msg) = viewModel.loadingState {
-                    ContentUnavailableView(
-                        "Failed to Load",
-                        systemImage: "wifi.slash",
-                        description: Text(msg)
-                    )
-                }
-
-                // Loading state
-                if viewModel.loadingState == .loading && viewModel.dayPrices.isEmpty {
-                    ProgressView("Loading prices…")
-                        .padding(.top, 40)
                 }
             }
-            .padding(.top, 16)
-            .padding(.bottom, 32)
-        }
-        .refreshable {
-            await viewModel.refresh()
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            headerView
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, 12)
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .bottom) { Divider() }
-        }
-        .sheet(isPresented: $showSettings) {
-            NavigationStack {
-                SettingsView(viewModel: viewModel)
+            .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showSettings) {
+                NavigationStack { SettingsView(viewModel: viewModel) }
             }
-        }
-        .task {
-            await NotificationService.shared.requestAuthorization()
-            await viewModel.refresh()
+            .task {
+                await NotificationService.shared.requestAuthorization()
+                await viewModel.refresh()
+            }
         }
     }
 
     // MARK: - Header
 
-    @ViewBuilder
-    private var headerView: some View {
-        HStack(alignment: .top, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("ComEd Pricing")
-                    .font(.title3)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.secondary)
+    private var headerBar: some View {
+        HStack {
+            Image("AppLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(height: 28)
+            Spacer()
+            HStack(spacing: 16) {
+                NavigationLink(destination: HourlyBreakdownView(
+                    dayPrices: viewModel.dayPrices,
+                    threshold: viewModel.alert.thresholdCents
+                )) {
+                    Image(systemName: "clock.fill")
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .disabled(viewModel.dayPrices.isEmpty)
 
-                if let current = viewModel.currentPrice {
-                    let status = viewModel.priceStatus(for: current.price)
-                    let color = Color.forPriceStatus(status)
+                Button {
+                    Task {
+                        guard !isRefreshing else { return }
+                        isRefreshing = true
+                        await viewModel.refresh()
+                        isRefreshing = false
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.6))
+                        .rotationEffect(.degrees(isRefreshing ? 360 : 0))
+                        .animation(
+                            isRefreshing
+                                ? .linear(duration: 0.7).repeatForever(autoreverses: false)
+                                : .default,
+                            value: isRefreshing
+                        )
+                }
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .padding(.bottom, 8)
+    }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(String(format: "%.1f", current.price))
-                            .font(.system(size: 52, weight: .bold, design: .rounded))
+    // MARK: - Price Hero
+
+    private var priceHero: some View {
+        VStack(spacing: 10) {
+            if let current = viewModel.currentPrice {
+                let status = viewModel.priceStatus(for: current.price)
+                let color = Color.forPriceStatus(status)
+
+                Label(status.label, systemImage: statusIcon(for: status))
+                    .font(.caption).fontWeight(.semibold)
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(color.opacity(0.15), in: Capsule())
+                    .overlay(Capsule().strokeBorder(color.opacity(0.3), lineWidth: 1))
+
+                // Rate + charging icon side by side
+                HStack(alignment: .center, spacing: 24) {
+                    // Rate (left-aligned)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(format: "%.1f¢", current.price))
+                            .font(.system(size: 64, weight: .bold, design: .rounded))
                             .foregroundStyle(color)
                             .contentTransition(.numericText())
-                        Text("¢/kWh")
-                            .font(.title2)
-                            .fontWeight(.medium)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack(spacing: 8) {
-                        Label(status.label, systemImage: statusIcon(for: status))
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(color)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(color.opacity(0.15), in: Capsule())
-
+                        Text("per kWh")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.35))
                         if let fetchedAt = viewModel.lastFetchedAt {
                             Text("Updated \(fetchedAt, style: .relative) ago")
                                 .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.white.opacity(0.25))
+                                .padding(.top, 2)
                         }
                     }
-                } else if viewModel.loadingState == .loading {
-                    ProgressView().padding(.top, 4)
+
+                    // Charging icon — always visible
+                    VStack(spacing: 8) {
+                        Button {
+                            Task {
+                                if tesla.isConnected {
+                                    chargingError = nil
+                                    chargingState = .starting
+                                    do {
+                                        try await TeslaAPIService.shared.startCharging()
+                                    } catch {
+                                        chargingError = error.localizedDescription
+                                    }
+                                    chargingState = .idle
+                                } else {
+                                    if let url = URL(string: "tesla://") {
+                                        await UIApplication.shared.open(url)
+                                    }
+                                }
+                            }
+                        } label: {
+                            ZStack {
+                                if chargingState == .starting {
+                                    ProgressView().tint(.yellow).scaleEffect(1.4)
+                                } else {
+                                    Image("EVChargeIcon")
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 90, height: 90)
+                                        .clipShape(Circle())
+                                        .shadow(color: .green.opacity(tesla.isConnected ? 0.5 : 0.2), radius: 12)
+                                        .opacity(tesla.isConnected ? 1.0 : 0.5)
+                                }
+                            }
+                            .frame(width: 90, height: 90)
+                        }
+                        .disabled(chargingState.isLoading)
+
+                        if tesla.isConnected {
+                            Button {
+                                Task {
+                                    chargingError = nil
+                                    chargingState = .stopping
+                                    do {
+                                        try await TeslaAPIService.shared.stopCharging()
+                                    } catch {
+                                        chargingError = error.localizedDescription
+                                    }
+                                    chargingState = .idle
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if chargingState == .stopping {
+                                        ProgressView().tint(.white).scaleEffect(0.7)
+                                    } else {
+                                        Image(systemName: "bolt.slash.fill")
+                                            .font(.caption2)
+                                    }
+                                    Text("Stop")
+                                        .font(.caption2).fontWeight(.semibold)
+                                }
+                                .foregroundStyle(.white.opacity(0.6))
+                                .padding(.horizontal, 12).padding(.vertical, 5)
+                                .background(.white.opacity(0.08), in: Capsule())
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                            }
+                            .disabled(chargingState.isLoading)
+                        } else {
+                            Text("Connect Tesla")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.3))
+                        }
+                    }
+                }
+                .padding(.horizontal, 32)
+                .frame(maxWidth: .infinity, alignment: .center)
+
+                if let err = chargingError {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
+                }
+
+            } else if viewModel.loadingState == .loading {
+                ProgressView().tint(.white)
+
+            } else if case .error(let msg) = viewModel.loadingState {
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.white.opacity(0.3))
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.3))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
                 }
             }
-
-            Spacer()
-
-            Button {
-                showSettings = true
-            } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .padding(10)
-                    .background(Color(.secondarySystemBackground), in: Circle())
-            }
-            .padding(.top, 4)
         }
+        .frame(maxWidth: .infinity)
+        .animation(.easeInOut, value: viewModel.currentPrice?.price)
+    }
+
+    // MARK: - Chart Section
+
+    private var chartSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Last 12 Hours")
+                .font(.caption).fontWeight(.semibold)
+                .foregroundStyle(.white.opacity(0.35))
+                .padding(.horizontal, 24)
+
+            HourlyChartView(
+                dayPrices: last12Hours,
+                threshold: viewModel.alert.thresholdCents
+            )
+        }
+        .padding(.bottom, 4)
     }
 
     private func statusIcon(for status: PriceStatus) -> String {

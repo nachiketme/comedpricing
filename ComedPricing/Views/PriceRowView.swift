@@ -8,25 +8,26 @@ struct PriceRowView: View {
         PriceStatus.from(price: point.price, threshold: threshold)
     }
 
+    private var color: Color { Color.forPriceStatus(status) }
+
     var body: some View {
         HStack {
             Text(point.timestamp.hourLabel)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.white.opacity(0.45))
                 .frame(width: 60, alignment: .leading)
 
             Spacer()
 
             Text(String(format: "%.1f¢", point.price))
-                .font(.subheadline)
-                .fontWeight(.semibold)
-                .foregroundStyle(Color.forPriceStatus(status))
+                .font(.subheadline).fontWeight(.semibold)
+                .foregroundStyle(color)
 
             Text(status.label)
                 .font(.caption)
-                .foregroundStyle(Color.forPriceStatus(status))
+                .foregroundStyle(color.opacity(0.7))
                 .frame(width: 65, alignment: .trailing)
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, 13)
     }
 }
