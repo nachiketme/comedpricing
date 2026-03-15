@@ -1,16 +1,24 @@
 import Foundation
 import AuthenticationServices
 import Security
+import CryptoKit
 
 struct TeslaVehicle: Codable, Identifiable {
     let id: Int64
-    let display_name: String
-    let state: String
+    let display_name: String?
+    let state: String?
+
+    var name: String { display_name ?? "Tesla \(id)" }
 }
 
 struct TeslaTokenResponse: Codable {
     let access_token: String
     let refresh_token: String?
+}
+
+private struct TeslaErrorResponse: Codable {
+    let error: String?
+    let error_description: String?
 }
 
 enum TeslaError: LocalizedError {
@@ -37,6 +45,7 @@ final class TeslaAuthService: ObservableObject {
 
     private var authSession: ASWebAuthenticationSession?
     private let presentationProvider = TeslaAuthPresentationProvider()
+    private var codeVerifier: String?
 
     private init() {
         isConnected = loadToken("tesla_access") != nil
@@ -55,13 +64,19 @@ final class TeslaAuthService: ObservableObject {
         isAuthenticating = true
         defer { isAuthenticating = false }
 
+        let verifier = makeCodeVerifier()
+        codeVerifier = verifier
+        let challenge = makeCodeChallenge(from: verifier)
+
         var comps = URLComponents(string: TeslaConfig.authURL)!
         comps.queryItems = [
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "client_id",     value: TeslaConfig.clientID),
-            URLQueryItem(name: "redirect_uri",  value: TeslaConfig.redirectURI),
-            URLQueryItem(name: "scope",         value: TeslaConfig.scopes),
-            URLQueryItem(name: "state",         value: UUID().uuidString)
+            URLQueryItem(name: "response_type",          value: "code"),
+            URLQueryItem(name: "client_id",              value: TeslaConfig.clientID),
+            URLQueryItem(name: "redirect_uri",           value: TeslaConfig.redirectURI),
+            URLQueryItem(name: "scope",                  value: TeslaConfig.scopes),
+            URLQueryItem(name: "state",                  value: UUID().uuidString),
+            URLQueryItem(name: "code_challenge",         value: challenge),
+            URLQueryItem(name: "code_challenge_method",  value: "S256")
         ]
 
         let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
@@ -116,31 +131,66 @@ final class TeslaAuthService: ObservableObject {
         guard let refresh = loadToken("tesla_refresh") else { throw TeslaError.notAuthenticated }
         var req = URLRequest(url: URL(string: TeslaConfig.tokenURL)!)
         req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let body = [
             "grant_type":    "refresh_token",
             "client_id":     TeslaConfig.clientID,
             "refresh_token": refresh
-        ])
+        ]
+        req.httpBody = body.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0.value)" }
+                          .joined(separator: "&")
+                          .data(using: .utf8)
         let (data, _) = try await URLSession.shared.data(for: req)
-        let tokens = try JSONDecoder().decode(TeslaTokenResponse.self, from: data)
-        saveToken(tokens.access_token, key: "tesla_access")
-        if let r = tokens.refresh_token { saveToken(r, key: "tesla_refresh") }
+        try decodeTokens(from: data)
     }
 
     // MARK: - Private
 
     private func exchangeCode(_ code: String) async throws {
+        guard let verifier = codeVerifier else { throw TeslaError.authFailed }
+        let body: [String: String] = [
+            "grant_type":    "authorization_code",
+            "client_id":     TeslaConfig.clientID,
+            "code":          code,
+            "redirect_uri":  TeslaConfig.redirectURI,
+            "code_verifier": verifier
+        ]
         var req = URLRequest(url: URL(string: TeslaConfig.tokenURL)!)
         req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "grant_type":   "authorization_code",
-            "client_id":    TeslaConfig.clientID,
-            "code":         code,
-            "redirect_uri": TeslaConfig.redirectURI
-        ])
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0.value)" }
+                          .joined(separator: "&")
+                          .data(using: .utf8)
         let (data, _) = try await URLSession.shared.data(for: req)
+        try decodeTokens(from: data)
+        codeVerifier = nil
+    }
+
+    // MARK: - PKCE
+
+    private func makeCodeVerifier() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private func makeCodeChallenge(from verifier: String) -> String {
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        return Data(digest).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private func decodeTokens(from data: Data) throws {
+        if let errorResponse = try? JSONDecoder().decode(TeslaErrorResponse.self, from: data),
+           let error = errorResponse.error {
+            let message = errorResponse.error_description ?? error
+            throw NSError(domain: "TeslaAuth", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
+        }
         let tokens = try JSONDecoder().decode(TeslaTokenResponse.self, from: data)
         saveToken(tokens.access_token, key: "tesla_access")
         if let r = tokens.refresh_token { saveToken(r, key: "tesla_refresh") }

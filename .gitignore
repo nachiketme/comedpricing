@@ -34,3 +34,6 @@ Carthage/Build/
 # App signing — never commit these
 *.p12
 *.mobileprovision
+
+# Secrets — never commit these
+Secrets.xcconfig

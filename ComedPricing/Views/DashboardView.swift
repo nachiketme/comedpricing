@@ -7,6 +7,7 @@ struct DashboardView: View {
     @State private var isRefreshing = false
     @State private var chargingState: ChargingButtonState = .idle
     @State private var chargingError: String?
+    @State private var showChargeConfirm = false
 
     enum ChargingButtonState {
         case idle, starting, stopping
@@ -48,7 +49,33 @@ struct DashboardView: View {
                 await NotificationService.shared.requestAuthorization()
                 await viewModel.refresh()
             }
+            .confirmationDialog(
+                chargeConfirmTitle,
+                isPresented: $showChargeConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Start Charging") {
+                    Task {
+                        chargingError = nil
+                        chargingState = .starting
+                        do {
+                            try await TeslaAPIService.shared.startCharging()
+                        } catch {
+                            chargingError = error.localizedDescription
+                        }
+                        chargingState = .idle
+                    }
+                }
+                Button("Not Now", role: .cancel) { }
+            }
         }
+    }
+
+    private var chargeConfirmTitle: String {
+        if let price = viewModel.currentPrice?.price {
+            return String(format: "Start charging at %.1f¢/kWh?", price)
+        }
+        return "Start charging now?"
     }
 
     // MARK: - Header
@@ -58,7 +85,7 @@ struct DashboardView: View {
             Image("AppLogo")
                 .resizable()
                 .scaledToFit()
-                .frame(height: 28)
+                .frame(height: 88)
             Spacer()
             HStack(spacing: 16) {
                 NavigationLink(destination: HourlyBreakdownView(
@@ -139,17 +166,10 @@ struct DashboardView: View {
                     // Charging icon — always visible
                     VStack(spacing: 8) {
                         Button {
-                            Task {
-                                if tesla.isConnected {
-                                    chargingError = nil
-                                    chargingState = .starting
-                                    do {
-                                        try await TeslaAPIService.shared.startCharging()
-                                    } catch {
-                                        chargingError = error.localizedDescription
-                                    }
-                                    chargingState = .idle
-                                } else {
+                            if tesla.isConnected {
+                                showChargeConfirm = true
+                            } else {
+                                Task {
                                     if let url = URL(string: "tesla://") {
                                         await UIApplication.shared.open(url)
                                     }
@@ -163,13 +183,13 @@ struct DashboardView: View {
                                     Image("EVChargeIcon")
                                         .resizable()
                                         .scaledToFit()
-                                        .frame(width: 90, height: 90)
+                                        .frame(width: 120, height: 120)
                                         .clipShape(Circle())
-                                        .shadow(color: .green.opacity(tesla.isConnected ? 0.5 : 0.2), radius: 12)
+                                        .shadow(color: .green.opacity(tesla.isConnected ? 0.5 : 0.2), radius: 16)
                                         .opacity(tesla.isConnected ? 1.0 : 0.5)
                                 }
                             }
-                            .frame(width: 90, height: 90)
+                            .frame(width: 120, height: 120)
                         }
                         .disabled(chargingState.isLoading)
 

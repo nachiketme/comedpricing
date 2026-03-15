@@ -5,6 +5,8 @@ struct SettingsView: View {
     @ObservedObject var viewModel: DashboardViewModel
     @ObservedObject private var tesla = TeslaAuthService.shared
     @State private var teslaError: String?
+    @State private var isLoadingVehicles = false
+    @State private var vehicleLoadError: String?
 
     var body: some View {
         ZStack {
@@ -17,13 +19,7 @@ struct SettingsView: View {
                         connectedTeslaSection
                     } else {
                         Button {
-                            Task {
-                                do {
-                                    try await tesla.authenticate()
-                                } catch {
-                                    teslaError = error.localizedDescription
-                                }
-                            }
+                            Task { await connectTesla() }
                         } label: {
                             HStack {
                                 Image(systemName: "bolt.car.fill")
@@ -90,22 +86,33 @@ struct SettingsView: View {
             .environment(\.defaultMinListRowHeight, 28)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .task(id: tesla.isConnected) {
+                guard tesla.isConnected, tesla.vehicles.isEmpty else { return }
+                await loadVehicles()
+            }
         }
     }
 
+    // MARK: - Connected Section
+
     @ViewBuilder
     private var connectedTeslaSection: some View {
-        // Vehicle picker
-        if tesla.vehicles.isEmpty {
-            Button("Load Vehicles") {
-                Task {
-                    do {
-                        let list = try await TeslaAPIService.shared.fetchVehicles()
-                        await MainActor.run { tesla.vehicles = list }
-                    } catch {
-                        teslaError = error.localizedDescription
-                    }
+        if isLoadingVehicles {
+            HStack {
+                Text("Loading vehicles…")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                ProgressView()
+            }
+        } else if let err = vehicleLoadError {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Button("Retry") {
+                    Task { await loadVehicles() }
                 }
+                .font(.caption)
             }
         } else if tesla.vehicles.count == 1 {
             LabeledContent("Vehicle") {
@@ -113,27 +120,52 @@ struct SettingsView: View {
                     Circle()
                         .fill(.green)
                         .frame(width: 8, height: 8)
-                    Text(tesla.vehicles[0].display_name)
+                    Text(tesla.vehicles[0].name)
                         .foregroundStyle(.secondary)
                 }
             }
-        } else {
+        } else if tesla.vehicles.count > 1 {
             Picker("Vehicle", selection: Binding(
                 get: { tesla.selectedVehicleID },
                 set: { id in
-                    if let id = id, let v = tesla.vehicles.first(where: { $0.id == id }) {
+                    if let id, let v = tesla.vehicles.first(where: { $0.id == id }) {
                         tesla.selectVehicle(v)
                     }
                 }
             )) {
                 ForEach(tesla.vehicles) { vehicle in
-                    Text(vehicle.display_name).tag(Optional(vehicle.id))
+                    Text(vehicle.name).tag(Optional(vehicle.id))
                 }
             }
         }
 
         Button("Disconnect Tesla", role: .destructive) {
             tesla.disconnect()
+            vehicleLoadError = nil
         }
+    }
+
+    // MARK: - Actions
+
+    private func connectTesla() async {
+        teslaError = nil
+        do {
+            try await tesla.authenticate()
+        } catch {
+            teslaError = error.localizedDescription
+        }
+    }
+
+    private func loadVehicles() async {
+        isLoadingVehicles = true
+        vehicleLoadError = nil
+        do {
+            let list = try await TeslaAPIService.shared.fetchVehicles()
+            tesla.vehicles = list
+            if list.count == 1 { tesla.selectVehicle(list[0]) }
+        } catch {
+            vehicleLoadError = error.localizedDescription
+        }
+        isLoadingVehicles = false
     }
 }
